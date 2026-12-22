@@ -9,22 +9,46 @@ from pathlib import Path
 from time import sleep
 import hashlib
 
-#### Viruss total congigs
-VIRUSTOTAL_API_KEY = 'bbf5711c4ca45931d99e05e1b3fb23dbda26ae683d0db5d44ea5e55e38b9d6aa'
+import re
+from werkzeug.utils import secure_filename
+
+#### VirusTotal configs (loaded from environment)
+VIRUSTOTAL_API_KEY = os.environ.get('VIRUSTOTAL_API_KEY', '')
 VIRUSTOTAL_SCAN_URL = 'https://www.virustotal.com/api/v3/files'
 VIRUSTOTAL_URL_REPORT_URL = 'https://www.virustotal.com/vtapi/v2/url/report'
 VIRUSTOTAL_URL_SCAN_URL = 'https://www.virustotal.com/vtapi/v2/url/scan'
+MAX_RAW_READ_BYTES = 10 * 1024 * 1024
 
 logging.basicConfig(level=logging.INFO)
 app = Flask(__name__)
 UPLOAD_FOLDER = 'uploads'
-if not os.path.exists(UPLOAD_FOLDER):
-    os.makedirs(UPLOAD_FOLDER)
+UPLOAD_ROOT = Path(UPLOAD_FOLDER).resolve()
+UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+
+_SAFE_ID_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+
+
+def _safe_upload_path(name: str) -> Path:
+    if not isinstance(name, str) or not name or not _SAFE_ID_RE.match(name) or '..' in name:
+        raise ValueError("Invalid file identifier")
+    candidate = (UPLOAD_ROOT / name).resolve()
+    if not candidate.is_relative_to(UPLOAD_ROOT):
+        raise ValueError("Invalid file path")
+    return candidate
+
+
+def _require_vt_api_key() -> str:
+    if not VIRUSTOTAL_API_KEY:
+        raise RuntimeError("VIRUSTOTAL_API_KEY environment variable is required")
+    return VIRUSTOTAL_API_KEY
 
 analyses = {}
 
 def run_volatility_commands(memory_dump_path, plugins):
-    volatility_path = r'C:\Users\JOHN CHARLES\Desktop\TechTonic Web\TechTonic-2B\backend\volatility3\vol.py'  
+    volatility_path = os.environ.get(
+        'VOLATILITY_PATH',
+        str(Path(__file__).resolve().parent.parent / 'volatility3' / 'vol.py'),
+    )
 
     ### path to the volatility framework source code 
     results = {}
@@ -59,11 +83,14 @@ def upload_memory_dump():
 
 @app.route('/api/analyze', methods=['POST'])
 def start_memory_analysis():
-    data = request.json
+    data = request.get_json(silent=True) or {}
     file_id = data.get('fileId')
     plugin = data.get('plugin')
-    file_path = os.path.join(UPLOAD_FOLDER, file_id)
-    if not os.path.exists(file_path):
+    try:
+        file_path = _safe_upload_path(file_id)
+    except ValueError:
+        return jsonify({"status": "error", "message": "Invalid fileId"}), 400
+    if not file_path.is_file():
         return jsonify({"status": "error", "message": "File not found"}), 404
     analysis_id = str(uuid.uuid4())
     analyses[analysis_id] = {
@@ -74,11 +101,10 @@ def start_memory_analysis():
     try:
         # If plugin is 'url_scan', call scan_urls_from_json
         if plugin == 'url_scan':
-            json_file_path = os.path.join(UPLOAD_FOLDER, file_id)
-            results = scan_urls_from_json(json_file_path)
+            results = scan_urls_from_json(str(file_path))
         else:
             # Handle other plugins
-            results = run_volatility_commands(file_path, [plugin])
+            results = run_volatility_commands(str(file_path), [plugin])
 
         analyses[analysis_id]["status"] = "completed"
         analyses[analysis_id]["results"] = results
@@ -116,20 +142,31 @@ def list_historical_analyses():
 
 @app.route('/api/raw-memory', methods=['POST'])
 def view_raw_memory():
-    data = request.json
+    data = request.get_json(silent=True) or {}
     file_id = data.get('fileId')
     start_address = data.get('startAddress')
     end_address = data.get('endAddress')
-    file_path = os.path.join(UPLOAD_FOLDER, file_id)
-    if not os.path.exists(file_path):
+    if (
+        not isinstance(start_address, int)
+        or not isinstance(end_address, int)
+        or start_address < 0
+        or end_address < start_address
+        or (end_address - start_address) > MAX_RAW_READ_BYTES
+    ):
+        return jsonify({"status": "error", "message": "Invalid address range"}), 400
+    try:
+        file_path = _safe_upload_path(file_id)
+    except ValueError:
+        return jsonify({"status": "error", "message": "Invalid fileId"}), 400
+    if not file_path.is_file():
         return jsonify({"status": "error", "message": "File not found"}), 404
     try:
         with open(file_path, 'rb') as f:
             f.seek(start_address)
             raw_memory = f.read(end_address - start_address)
         return jsonify({"status": "success", "rawMemory": raw_memory.hex()}), 200
-    except Exception as e:
-        return jsonify({"status": "error", "message": str(e)}), 500
+    except OSError:
+        return jsonify({"status": "error", "message": "Unable to read memory file"}), 500
 
 @app.route('/')
 def index():
@@ -227,25 +264,32 @@ def parse_response(response):
 
 @app.route("/upload_url_scan", methods=["POST"])
 def vt_url_scan():
-    urls = json.loads(request.form.get("urls"))
-    params = {"apikey": VIRUSTOTAL_API_KEY}
-    response = requests.post(VIRUSTOTAL_URL_SCAN_URL, params=params, data={"url": urls})
+    urls = json.loads(request.form.get("urls", "[]"))
+    response = requests.post(
+        VIRUSTOTAL_URL_SCAN_URL,
+        data={"apikey": _require_vt_api_key(), "url": urls},
+        timeout=30,
+    )
     return response.json()
 
 @app.route("/upload_url_report", methods=["POST"])
 def vt_url_report():
     resource = request.form.get("resource")
-    params = {"apikey": VIRUSTOTAL_API_KEY, "resource": resource, "scan": 1}
-    response = requests.get(VIRUSTOTAL_URL_REPORT_URL, params=params)
+    response = requests.post(
+        VIRUSTOTAL_URL_REPORT_URL,
+        data={"apikey": _require_vt_api_key(), "resource": resource, "scan": 1},
+        timeout=30,
+    )
     return response.json()
 
 @app.route('/upload_file_scan', methods=['POST'])
 def vt_file_scan():
     file = request.files['file']
-    filename = os.path.join(UPLOAD_FOLDER, file.filename)
-    file.save(filename)
+    safe_name = secure_filename(file.filename or '') or f"{uuid.uuid4()}.bin"
+    file_path = _safe_upload_path(safe_name)
+    file.save(file_path)
     url = vt_get_upload_url()
-    response = vt_post_files(file, url=url)
+    response = vt_post_files(file_path, url=url)
     f_hash = vt_get_analyses(response)
     response = vt_get_data(f_hash)
     output = parse_response(response)
@@ -255,17 +299,18 @@ def vt_file_scan():
 def vt_hash():
     file = request.files['file']
     hash_alg = request.form.get('hash_alg')
-    filename = os.path.join(UPLOAD_FOLDER, file.filename)
+    safe_name = secure_filename(file.filename or '') or f"{uuid.uuid4()}.bin"
+    filename = _safe_upload_path(safe_name)
     file.save(filename)
     f_hash = hash_it(filename, hash_alg)
     response = vt_get_data(f_hash)
     if response.status_code == 404:
         url = vt_get_upload_url()
-        response = vt_post_files(file, url=url)
+        response = vt_post_files(filename, url=url)
         f_hash = vt_get_analyses(response)
         response = vt_get_data(f_hash)
     output = parse_response(response)
     return jsonify(output)
 
 if __name__ == '__main__':
-    app.run(debug=True)
+    app.run(debug=os.environ.get('FLASK_DEBUG', 'false').lower() == 'true')

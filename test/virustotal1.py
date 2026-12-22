@@ -1,5 +1,6 @@
 import hashlib
 import argparse
+import os
 from time import sleep
 from pathlib import Path
 from pprint import pprint
@@ -8,8 +9,8 @@ import json
 
 try:
     from key import API_KEY
-except:
-    API_KEY = "YOUR_API_KEY"
+except ImportError:
+    API_KEY = os.environ.get("VIRUSTOTAL_API_KEY", "")
 
 HEADERS = {"x-apikey": API_KEY}
 
@@ -111,9 +112,14 @@ def send_to_gemini(parsed_response):
     :param parsed_response: Parsed response from VirusTotal API
     :return: Response from Gemini API
     """
-    apiKey = 'AIzaSyAyr7vovEdSIPLK43soiSvtHzDAC-mG-UY'
-    apiUrl = f'https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:generateContent?key={apiKey}'
-    headers = {"Content-Type": "application/json"}
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY environment variable is required")
+    apiUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:generateContent'
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
 
     # Constructing the prompt text
     prompt_text = (
@@ -146,7 +152,7 @@ def send_to_gemini(parsed_response):
         ]
     }
 
-    response = requests.post(apiUrl, headers=headers, json=payload)
+    response = requests.post(apiUrl, headers=headers, json=payload, timeout=30)
     if response.status_code != 200:
         raise Exception(f"Gemini API request failed with status code {response.status_code}: {response.text}")
     return response.json()

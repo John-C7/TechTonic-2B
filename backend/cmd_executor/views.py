@@ -6,29 +6,38 @@ from django.shortcuts import get_object_or_404
 from .models import MemoryDump, AnalysisResult
 from .serializers import MemoryDumpSerializer, AnalysisResultSerializer
 import os
+import re
 import subprocess
+import sys
+from pathlib import Path
+
+PLUGINS_DIR = (Path(__file__).resolve().parent.parent / 'plugins').resolve()
+_PLUGIN_NAME_RE = re.compile(r'^[A-Za-z0-9_-]+(?:\.py)?$')
+
 
 def start_memory_analysis(request):
     file_id = request.data.get('fileId')
     plugin = request.data.get('plugin')
+    if not isinstance(plugin, str) or not _PLUGIN_NAME_RE.match(plugin):
+        return Response({"error": "Invalid plugin name"}, status=status.HTTP_400_BAD_REQUEST)
     try:
         memory_dump = MemoryDump.objects.get(id=file_id)
         analysis = Analysis.objects.create(memory_dump=memory_dump, plugin=plugin, status='analysis_started')
 
-        # Define the plugin path and memory dump file path
-        plugin_path = os.path.join('../plugins', plugin)
-        memory_dump_path = memory_dump.file.path
-
-        # Check if the plugin exists
-        if not os.path.isfile(plugin_path):
+        # Resolve and verify the plugin stays inside PLUGINS_DIR
+        plugin_path = (PLUGINS_DIR / plugin).resolve()
+        if not plugin_path.is_relative_to(PLUGINS_DIR) or not plugin_path.is_file():
             analysis.status = 'failed'
             analysis.results = 'Plugin not found'
             analysis.save()
             return Response({"error": "Plugin not found"}, status=status.HTTP_404_NOT_FOUND)
 
-        # Execute the plugin
-        process = Popen([plugin_path, memory_dump_path], stdout=PIPE, stderr=PIPE)
-        stdout, stderr = process.communicate()
+        memory_dump_path = memory_dump.file.path
+        cmd = [sys.executable, str(plugin_path), memory_dump_path] if plugin_path.suffix == '.py' else [str(plugin_path), memory_dump_path]
+
+        # Execute the plugin without shell interpolation
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stdout, stderr = process.communicate(timeout=120)
 
         if process.returncode == 0:
             analysis.status = 'completed'

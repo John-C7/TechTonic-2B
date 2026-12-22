@@ -1,27 +1,46 @@
 import { Request, Response } from "express";
-import { spawn } from 'child_process';
+import { spawn } from "child_process";
+import path from "path";
 
 export const cmdExecutor = async (req: Request, res: Response) => {
-    try {
-        const command = "cd /home/ayush/TechTonic-2B/backend/volatility3; python3 vol.py -f /home/ayush/TechTonic-2B/backend/memory_dumps/charlie-2009-11-23.mddramimage windows.pstree.PsTree"
-
-        try {
-            const childProcess = spawn(command, {
-                shell: true,
-                stdio: ['ignore', 'pipe', 'pipe'] // Ignoring stdin, piping stdout and stderr
-            });
-
-            childProcess.stdout.pipe(res); // Stream stdout directly to response
-            childProcess.stderr.pipe(res); // Stream stderr directly to response
-
-            childProcess.on('close', (code) => {
-                console.log(`Child process exited with code ${code}`);
-                res.end(); // End response when process finishes
-            });
-        } catch (err) {
-            res.status(500).json({ error: err });
-        }
-    } catch (error) {
-        res.status(400).send({ error: "Error creating user" });
+    const volatilityDir = process.env["VOLATILITY_DIR"];
+    const memoryDumpPath = process.env["MEMORY_DUMP_PATH"];
+    if (!volatilityDir || !memoryDumpPath) {
+        return res.status(503).json({ error: "Volatility execution is not configured" });
     }
+
+    const volScript = path.resolve(volatilityDir, "vol.py");
+    const childProcess = spawn(
+        "python3",
+        [volScript, "-f", path.resolve(memoryDumpPath), "windows.pstree.PsTree"],
+        {
+            cwd: path.resolve(volatilityDir),
+            shell: false,
+            stdio: ["ignore", "pipe", "pipe"],
+        }
+    );
+
+    req.on("close", () => {
+        if (!childProcess.killed) {
+            childProcess.kill();
+        }
+    });
+
+    childProcess.stdout.pipe(res, { end: false });
+    childProcess.stderr.pipe(res, { end: false });
+
+    childProcess.on("error", () => {
+        if (!res.headersSent) {
+            res.status(500).json({ error: "Failed to start analysis process" });
+        } else if (!res.writableEnded) {
+            res.end();
+        }
+    });
+
+    childProcess.on("close", (code: number | null) => {
+        console.log(`Child process exited with code ${code}`);
+        if (!res.writableEnded) {
+            res.end();
+        }
+    });
 };
