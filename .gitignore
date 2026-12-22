@@ -133,3 +133,5 @@ static
 frontend
 uploads
 memory-forensics-frontend
+__pycache__/
+*.pyc
