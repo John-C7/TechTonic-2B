@@ -20,8 +20,8 @@ export const cmdExecutor = async (req: Request, res: Response) => {
         }
     );
 
-    req.on("close", () => {
-        if (!childProcess.killed) {
+    res.on("close", () => {
+        if (!res.writableEnded && !childProcess.killed) {
             childProcess.kill();
         }
     });

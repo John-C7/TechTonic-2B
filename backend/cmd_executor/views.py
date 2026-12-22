@@ -37,7 +37,15 @@ def start_memory_analysis(request):
 
         # Execute the plugin without shell interpolation
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        stdout, stderr = process.communicate(timeout=120)
+        try:
+            stdout, stderr = process.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            analysis.status = 'failed'
+            analysis.results = 'Plugin execution timed out'
+            analysis.save()
+            return Response({"error": "Plugin execution timed out"}, status=status.HTTP_504_GATEWAY_TIMEOUT)
 
         if process.returncode == 0:
             analysis.status = 'completed'
